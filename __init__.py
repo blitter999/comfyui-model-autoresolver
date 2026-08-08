@@ -59,7 +59,7 @@ riavviare ComfyUI. Non aggiunge nodi al grafo: è pura infrastruttura
 di servizio per il Manager / Workflow Overview.
 """
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 # Changelog:
 #   1.0.0 - prima versione: ricerca euristica HuggingFace + download
 #           server-side con progress bar
@@ -73,6 +73,14 @@ __version__ = "1.3.0"
 #           anche a pulsante nascosto; verifica integrità on-demand
 #           (hash SHA256) dei file già presenti su disco, con opzione
 #           "elimina e riscarica" se corrotti; licenza GPL-3.0
+#   1.3.1 - aggiunto pulsante "Force redownload" per file già presenti
+#           ma senza hash disponibile (prima non c'era alcuna azione
+#           possibile in quel caso)
+#   1.4.0 - fix performance: scrittura su disco e calcolo hash spostati
+#           su thread separati (asyncio.to_thread) invece che bloccare
+#           l'event loop del server; prima, download paralleli si
+#           rallentavano a vicenda e una verifica integrità su file
+#           grandi bloccava l'intero server durante la lettura
 
 import asyncio
 import hashlib
@@ -143,6 +151,23 @@ def _normalize_download_url(url: str) -> str:
     return url
 
 
+def _hash_file_into(path: str, hasher, read_chunk: int = 4 * 1024 * 1024):
+    """Legge un file e ne aggiorna l'hasher, in blocchi. Funzione sincrona
+    pensata per essere sempre chiamata via asyncio.to_thread, mai
+    direttamente da un coroutine, per non bloccare l'event loop."""
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(read_chunk), b""):
+            hasher.update(block)
+
+
+def _write_chunk(f, chunk: bytes, hasher):
+    """Scrive un chunk su disco e aggiorna l'hash, se presente. Funzione
+    sincrona pensata per essere chiamata via asyncio.to_thread."""
+    f.write(chunk)
+    if hasher is not None:
+        hasher.update(chunk)
+
+
 async def _broadcast_progress(filename, downloaded, total):
     """Manda il progresso a TUTTI i client connessi (non solo a quello
     che ha avviato il job), così anche riaprendo il pannello in una
@@ -162,7 +187,16 @@ async def _broadcast_progress(filename, downloaded, total):
 async def _run_download_job(job_id: str, filename: str, folder: str, url: str,
                              expected_hash: str, hash_type: str):
     """Task in background: scarica il file, indipendentemente da quale
-    client (o nessuno) sia connesso mentre gira."""
+    client (o nessuno) sia connesso mentre gira.
+
+    NOTA SULLE PERFORMANCE: tutte le operazioni sincrone e potenzialmente
+    lente (scrittura su disco, calcolo hash) girano su asyncio.to_thread
+    invece che direttamente nel coroutine. Senza questo, ogni f.write()
+    bloccherebbe l'intero event loop del server per la durata della
+    scrittura — con più download in parallelo (es. "Download all"), o
+    con un disco lento (es. bind-mount Docker Desktop/WSL2 verso un
+    volume Windows), l'effetto è che i job si rallentano a vicenda
+    invece di scaricare davvero in parallelo."""
     job = _JOBS[job_id]
     dest = job["dest"]
     tmp_dest = dest + ".part"
@@ -171,9 +205,7 @@ async def _run_download_job(job_id: str, filename: str, folder: str, url: str,
 
     hasher = hashlib.sha256() if expected_hash else None
     if hasher is not None and resume_from > 0:
-        with open(tmp_dest, "rb") as f:
-            for block in iter(lambda: f.read(1024 * 1024), b""):
-                hasher.update(block)
+        await asyncio.to_thread(_hash_file_into, tmp_dest, hasher)
 
     try:
         request_headers = {}
@@ -213,15 +245,20 @@ async def _run_download_job(job_id: str, filename: str, folder: str, url: str,
                 job["downloaded"] = downloaded
                 job["total"] = total
                 job["status"] = "running"
-                chunk_size = 1024 * 1024
+                # chunk più grande = meno chiamate a asyncio.to_thread
+                # (overhead per chiamata), buon compromesso tra
+                # reattività della progress bar e throughput
+                chunk_size = 4 * 1024 * 1024
                 file_mode = "ab" if resume_from > 0 else "wb"
 
                 last_broadcast = 0
                 with open(tmp_dest, file_mode) as f:
                     async for chunk in resp.content.iter_chunked(chunk_size):
-                        f.write(chunk)
-                        if hasher is not None:
-                            hasher.update(chunk)
+                        # scrittura + hash su thread separato: senza
+                        # questo, ogni chunk scritto bloccherebbe
+                        # l'event loop e rallenterebbe tutti gli altri
+                        # download in corso in parallelo
+                        await asyncio.to_thread(_write_chunk, f, chunk, hasher)
                         downloaded += len(chunk)
                         job["downloaded"] = downloaded
                         job["total"] = total
@@ -411,9 +448,11 @@ if routes is not None:
 
         hasher = hashlib.sha256()
         try:
-            with open(dest, "rb") as f:
-                for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                    hasher.update(block)
+            # via to_thread: senza questo, verificare un file da 38GB
+            # bloccherebbe l'intero server (incluso il progresso di
+            # eventuali altri download in corso) per tutta la durata
+            # della lettura
+            await asyncio.to_thread(_hash_file_into, dest, hasher)
         except Exception as e:
             return web.json_response({"error": f"unable to read file: {e}"}, status=500)
 

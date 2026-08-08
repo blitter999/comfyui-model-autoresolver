@@ -288,7 +288,16 @@ function renderEmbeddedRow(m, existingJob, isMissing) {
       ui.btn.textContent = "Verify integrity";
       ui.btn.onclick = () => verifyIntegrity(m, ui);
     } else {
-      ui.btn.remove();
+      // no hash available: we can't verify it, but the user might
+      // still want to force a redownload if they suspect it's stale
+      // or corrupted — offer that instead of leaving no action at all
+      ui.btn.className = "mar-btn secondary";
+      ui.btn.textContent = "Force redownload";
+      ui.btn.onclick = () => {
+        if (confirm(`This will delete and redownload "${m.filename}". Continue?`)) {
+          beginDownload(m.filename, m.directory, m.url, m.hash, m.hash_type, ui, true);
+        }
+      };
     }
     return { row, ui, needsManualStart: false };
   }

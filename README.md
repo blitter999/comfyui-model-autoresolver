@@ -188,9 +188,9 @@ recently-shared workflow using the standard.
 
 ## Version
 
-Current version: **1.3.0** (shown in the panel title and in the
+Current version: **1.4.0** (shown in the panel title and in the
 container logs on startup as `[model-autoresolver] loaded, version
-1.3.0`).
+1.4.0`).
 
 **1.0.0** — first version: heuristic HuggingFace search + server-side
 download with progress bar.
@@ -207,6 +207,40 @@ has models missing on disk (periodic check).
 panel even when the button is hidden; on-demand integrity verification
 (SHA256) for files already on disk, with a "delete & redownload"
 option if corrupted; GPL-3.0 license.
+
+**1.3.1** — added a "Force redownload" button for files that already
+exist on disk but have no hash available (previously there was no
+action possible for that case at all).
+
+**1.4.0** — performance fix: disk writes and hash computation now run
+on separate threads (`asyncio.to_thread`) instead of blocking the
+server's event loop. Previously, parallel downloads would slow each
+other down, and verifying a large file's integrity would freeze the
+entire server for the duration of the read.
+
+## Performance notes
+
+Disk writes and SHA256 hashing are CPU/IO-bound synchronous
+operations. They now run via `asyncio.to_thread` rather than directly
+in the async event loop, so:
+
+- Multiple parallel downloads (e.g. via "Download all") no longer
+  block each other's disk writes
+- Verifying a large file's integrity (which reads the whole file) no
+  longer freezes progress reporting for other downloads running at
+  the same time
+
+If downloads still feel slow after this fix, the bottleneck is likely
+elsewhere:
+- **Disk/volume speed** — bind-mounting a Windows volume into
+  Docker Desktop/WSL2 is a known source of slow writes; test with
+  `dd if=/dev/zero of=<models_dir>/testfile bs=1M count=500
+  oflag=direct` inside the container
+- **Single-connection downloads** — unlike `aria2c -x8`, this
+  extension uses one HTTP connection per file, so it won't outrun a
+  per-connection throttled mirror
+- **Too many parallel jobs** sharing the same network link — try
+  downloading one file at a time and compare
 
 ## Keyboard shortcut
 
@@ -244,6 +278,13 @@ the end of every download started through this extension (see
 "Integrity verification" above) — that one catches corruption during
 *this extension's own* downloads; this one catches corruption from
 *any* source, including files placed there manually or by other tools.
+
+**No hash available?** If the workflow doesn't provide a SHA256 hash
+for a file that's already on disk, integrity can't be checked — in
+that case the row shows a **"Force redownload"** button instead
+(asks for confirmation first, since it deletes the existing file).
+Use it if you suspect the file is stale or was downloaded incorrectly
+but have no hash to confirm it either way.
 
 ## Security
 
